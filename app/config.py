@@ -50,6 +50,7 @@ def load_env_file(path: Path = ENV_FILE) -> None:
 load_env_file()
 
 APP_ENV = os.getenv("APP_ENV", "production").strip().lower() or "production"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 
 class AISettings:

@@ -2,18 +2,30 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
-from app.config import DB_PATH, ensure_storage_dirs
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover - only hit before dependencies are installed
+    psycopg = None
+    dict_row = None
+
+from app.config import DATABASE_URL, DB_PATH, ensure_storage_dirs
 from app.utils import now_iso
 
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+POSTGRES_ENABLED = DATABASE_URL.startswith(("postgresql://", "postgres://"))
 
 
-def get_connection() -> sqlite3.Connection:
+def get_connection() -> Any:
     ensure_storage_dirs()
+    if POSTGRES_ENABLED:
+        if psycopg is None or dict_row is None:
+            raise RuntimeError("psycopg is required when DATABASE_URL points to PostgreSQL")
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
     connection = sqlite3.connect(DB_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -21,9 +33,23 @@ def get_connection() -> sqlite3.Connection:
     return connection
 
 
+def placeholder() -> str:
+    return "%s" if POSTGRES_ENABLED else "?"
+
+
+def execute_schema(connection: Any, schema_sql: str) -> None:
+    if POSTGRES_ENABLED:
+        for statement in (item.strip() for item in schema_sql.split(";")):
+            if statement:
+                connection.execute(statement)
+        return
+    connection.executescript(schema_sql)
+
+
 def init_db() -> None:
     with get_connection() as connection:
-        connection.executescript(
+        execute_schema(
+            connection,
             """
             CREATE TABLE IF NOT EXISTS schema_meta (
               key TEXT PRIMARY KEY,
@@ -85,12 +111,12 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_poster_tasks_status
               ON poster_tasks(status);
-            """
+            """,
         )
         connection.execute(
-            """
+            f"""
             INSERT INTO schema_meta(key, value)
-            VALUES('schema_version', ?)
+            VALUES('schema_version', {placeholder()})
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             """,
             (SCHEMA_VERSION,),
@@ -114,14 +140,15 @@ def upsert_product(product: dict[str, Any]) -> None:
     stamp = now_iso()
     created_at = product.get("created_at") or stamp
     updated_at = stamp
+    ph = placeholder()
     with get_connection() as connection:
         connection.execute(
-            """
+            f"""
             INSERT INTO products(
               id, name, model, category, short_description, selling_points_json,
               source, material_dir, created_at, updated_at
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name,
               model = excluded.model,
@@ -149,28 +176,32 @@ def upsert_product(product: dict[str, Any]) -> None:
 
 def list_products() -> list[dict[str, Any]]:
     with get_connection() as connection:
-        rows = connection.execute("SELECT * FROM products ORDER BY name COLLATE NOCASE").fetchall()
+        rows = connection.execute("SELECT * FROM products ORDER BY name").fetchall()
     return [row_to_product(row) for row in rows]
 
 
 def get_product(product_id: str) -> dict[str, Any] | None:
     with get_connection() as connection:
-        row = connection.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        row = connection.execute(f"SELECT * FROM products WHERE id = {placeholder()}", (product_id,)).fetchone()
     return row_to_product(row) if row else None
 
 
-def row_to_product(row: sqlite3.Row) -> dict[str, Any]:
+def row_get(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
+    return row[key]
+
+
+def row_to_product(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     return {
-        "id": row["id"],
-        "name": row["name"],
-        "model": row["model"],
-        "category": row["category"],
-        "short_description": row["short_description"],
-        "selling_points": json_loads(row["selling_points_json"], []),
-        "source": row["source"],
-        "material_dir": row["material_dir"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
+        "id": row_get(row, "id"),
+        "name": row_get(row, "name"),
+        "model": row_get(row, "model"),
+        "category": row_get(row, "category"),
+        "short_description": row_get(row, "short_description"),
+        "selling_points": json_loads(row_get(row, "selling_points_json"), []),
+        "source": row_get(row, "source"),
+        "material_dir": row_get(row, "material_dir"),
+        "created_at": row_get(row, "created_at"),
+        "updated_at": row_get(row, "updated_at"),
     }
 
 
@@ -178,14 +209,15 @@ def upsert_asset(asset: dict[str, Any]) -> None:
     stamp = now_iso()
     created_at = asset.get("created_at") or stamp
     updated_at = stamp
+    ph = placeholder()
     with get_connection() as connection:
         connection.execute(
-            """
+            f"""
             INSERT INTO assets(
               id, asset_type, name, file_name, public_url, mime_type, size_bytes,
               width, height, tags_json, source, product_id, file_path, created_at, updated_at
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             ON CONFLICT(id) DO UPDATE SET
               asset_type = excluded.asset_type,
               name = excluded.name,
@@ -227,21 +259,22 @@ def list_assets(
     source: str | None = None,
     product_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    ph = placeholder()
     clauses: list[str] = []
     params: list[str] = []
     if asset_type:
-        clauses.append("asset_type = ?")
+        clauses.append(f"asset_type = {ph}")
         params.append(asset_type)
     if source:
-        clauses.append("source = ?")
+        clauses.append(f"source = {ph}")
         params.append(source)
     if product_id:
-        clauses.append("product_id = ?")
+        clauses.append(f"product_id = {ph}")
         params.append(product_id)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_connection() as connection:
         rows = connection.execute(
-            f"SELECT * FROM assets {where} ORDER BY asset_type, name COLLATE NOCASE",
+            f"SELECT * FROM assets {where} ORDER BY asset_type, name",
             params,
         ).fetchall()
     return [row_to_asset(row) for row in rows]
@@ -249,40 +282,41 @@ def list_assets(
 
 def get_asset(asset_id: str) -> dict[str, Any] | None:
     with get_connection() as connection:
-        row = connection.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        row = connection.execute(f"SELECT * FROM assets WHERE id = {placeholder()}", (asset_id,)).fetchone()
     return row_to_asset(row) if row else None
 
 
-def row_to_asset(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_asset(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     return {
-        "id": row["id"],
-        "asset_type": row["asset_type"],
-        "name": row["name"],
-        "file_name": row["file_name"],
-        "public_url": row["public_url"],
-        "mime_type": row["mime_type"],
-        "size_bytes": row["size_bytes"],
-        "width": row["width"],
-        "height": row["height"],
-        "tags": json_loads(row["tags_json"], []),
-        "source": row["source"],
-        "product_id": row["product_id"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-        "_file_path": row["file_path"],
+        "id": row_get(row, "id"),
+        "asset_type": row_get(row, "asset_type"),
+        "name": row_get(row, "name"),
+        "file_name": row_get(row, "file_name"),
+        "public_url": row_get(row, "public_url"),
+        "mime_type": row_get(row, "mime_type"),
+        "size_bytes": row_get(row, "size_bytes"),
+        "width": row_get(row, "width"),
+        "height": row_get(row, "height"),
+        "tags": json_loads(row_get(row, "tags_json"), []),
+        "source": row_get(row, "source"),
+        "product_id": row_get(row, "product_id"),
+        "created_at": row_get(row, "created_at"),
+        "updated_at": row_get(row, "updated_at"),
+        "_file_path": row_get(row, "file_path"),
     }
 
 
 def upsert_task(task: dict[str, Any]) -> None:
+    ph = placeholder()
     with get_connection() as connection:
         connection.execute(
-            """
+            f"""
             INSERT INTO poster_tasks(
               task_id, status, progress, current_step, poster_json, error_json,
               request_json, resolved_asset_ids_json, copy_json, fusion_json,
               compliance_json, created_at, updated_at
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             ON CONFLICT(task_id) DO UPDATE SET
               status = excluded.status,
               progress = excluded.progress,
@@ -316,7 +350,7 @@ def upsert_task(task: dict[str, Any]) -> None:
 
 def get_task(task_id: str) -> dict[str, Any] | None:
     with get_connection() as connection:
-        row = connection.execute("SELECT * FROM poster_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        row = connection.execute(f"SELECT * FROM poster_tasks WHERE task_id = {placeholder()}", (task_id,)).fetchone()
     return row_to_task(row) if row else None
 
 
@@ -330,21 +364,21 @@ def update_task(task_id: str, **changes: Any) -> dict[str, Any]:
     return task
 
 
-def row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_task(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     return {
-        "task_id": row["task_id"],
-        "status": row["status"],
-        "progress": row["progress"],
-        "current_step": row["current_step"],
-        "poster": json_loads(row["poster_json"], None),
-        "error": json_loads(row["error_json"], None),
-        "request": json_loads(row["request_json"], {}),
-        "resolved_asset_ids": json_loads(row["resolved_asset_ids_json"], {}),
-        "copy": json_loads(row["copy_json"], None),
-        "fusion": json_loads(row["fusion_json"], None),
-        "compliance": json_loads(row["compliance_json"], None),
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
+        "task_id": row_get(row, "task_id"),
+        "status": row_get(row, "status"),
+        "progress": row_get(row, "progress"),
+        "current_step": row_get(row, "current_step"),
+        "poster": json_loads(row_get(row, "poster_json"), None),
+        "error": json_loads(row_get(row, "error_json"), None),
+        "request": json_loads(row_get(row, "request_json"), {}),
+        "resolved_asset_ids": json_loads(row_get(row, "resolved_asset_ids_json"), {}),
+        "copy": json_loads(row_get(row, "copy_json"), None),
+        "fusion": json_loads(row_get(row, "fusion_json"), None),
+        "compliance": json_loads(row_get(row, "compliance_json"), None),
+        "created_at": row_get(row, "created_at"),
+        "updated_at": row_get(row, "updated_at"),
     }
 
 
@@ -357,15 +391,16 @@ def mark_interrupted_tasks() -> None:
             "details": {},
         }
     )
+    ph = placeholder()
     with get_connection() as connection:
         connection.execute(
-            """
+            f"""
             UPDATE poster_tasks
             SET status = 'failed',
                 progress = 100,
                 current_step = '服务重启，任务中断',
-                error_json = ?,
-                updated_at = ?
+                error_json = {ph},
+                updated_at = {ph}
             WHERE status IN ('pending', 'processing')
             """,
             (error, stamp),
