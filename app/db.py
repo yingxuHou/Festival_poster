@@ -24,7 +24,7 @@ def get_connection() -> Any:
     if POSTGRES_ENABLED:
         if psycopg is None or dict_row is None:
             raise RuntimeError("psycopg is required when DATABASE_URL points to PostgreSQL")
-        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=30)
 
     connection = sqlite3.connect(DB_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
